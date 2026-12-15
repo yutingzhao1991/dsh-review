@@ -15,7 +15,8 @@
  * 输入方式优先「能选就别让人填」：
  *
  * - 开关用 `Switch`；三选一用 `SegmentedControl`；多选/长列表用 `Menu` 下拉或 `Checkbox` 组；
- * - provider / model 来自宿主实时目录（`remote.session.modelCatalog()`），不让人背模型名；
+ * - provider / model 来自宿主实时目录（0.3 起 `remote.models.catalog()`，旧宿主回退
+ *   `remote.session.modelCatalog()`），不让人背模型名；
  * - `reviewers` 与 `modes` 是结构化编辑器（增删行 + 逐字段选择），写回时仍然落到同一份
  *   JSON 值上，所以存储格式与 YAML 完全一致；想手写 JSON 也有折叠的兜底入口。
  */
@@ -2582,20 +2583,39 @@ h5.dsh-review-subgroup-title {
 					}
 				}
 			};
-			// `remote.session` 是命名空间服务：有的组合能直接 get 到，有的要从 `remote` 上取。
-			// 每次都重新取：插件 apply 时服务可能还没注册，不能把 undefined 缓存下来。
-			const pickRemote = (scope) => {
+			// 模型目录属于命名空间服务：DSH 0.3 起是 `remote.models.catalog()`，更旧宿主是
+			// `remote.session.modelCatalog()`。两种都认，而且每次现取、不缓存，因为插件
+			// apply 时服务可能还没注册。
+			const pickCatalog = (scope) => {
+				const seen = new Set();
+				const services = [];
+				const add = (service) => {
+					if (service === undefined || service === null || seen.has(service)) return;
+					seen.add(service);
+					services.push(service);
+				};
 				try {
-					const service = scope?.get?.('remote');
-					if (service?.session?.modelCatalog !== undefined) return service.session;
+					const remote = scope?.get?.('remote');
+					add(remote?.models);
+					add(remote?.session);
 				} catch {
 					/* 换下一条路 */
 				}
 				try {
-					return scope?.get?.('remote.session');
+					add(scope?.get?.('remote.models'));
 				} catch {
-					return undefined;
+					/* 服务还没注册 */
 				}
+				try {
+					add(scope?.get?.('remote.session'));
+				} catch {
+					/* 服务还没注册 */
+				}
+				for (const service of services) {
+					if (typeof service?.catalog === 'function') return () => service.catalog();
+					if (typeof service?.modelCatalog === 'function') return () => service.modelCatalog();
+				}
+				return undefined;
 			};
 			let loading = false;
 			/** 后台刷新定时器：一次保存可能触发多条失效事件，合并成一次。 */
@@ -2609,17 +2629,17 @@ h5.dsh-review-subgroup-title {
 			 */
 			const loadCatalog = async (scope, options = {}) => {
 				const silent = options.silent === true;
-				const remote = pickRemote(scope === undefined ? ctx : scope);
+				const fetchCatalog = pickCatalog(scope === undefined ? ctx : scope);
 				if (loading) return false;
-				// 服务还没就绪：保持 idle，等 `remote.session` 注册后由 inject / 事件再试。
-				if (typeof remote?.modelCatalog !== 'function') return false;
+				// 服务还没就绪：保持 idle，等 `remote.models` / `remote.session` 注册后由 inject / 事件再试。
+				if (typeof fetchCatalog !== 'function') return false;
 				loading = true;
 				if (!silent) {
 					catalog = { ...catalog, status: 'loading' };
 					notify();
 				}
 				try {
-					const response = await remote.modelCatalog();
+					const response = await fetchCatalog();
 					if (response?.ok === true) {
 						catalog = {
 							status: 'ready',
@@ -2656,19 +2676,20 @@ h5.dsh-review-subgroup-title {
 			 * 首次加载的时机。
 			 *
 			 * 这里不能用「apply 时取一次 remote」的写法：刚装好插件、页面第一次打开时，
-			 * `remote.session` 往往还没注册，那一刻取到 undefined 就再也不会重试，模型下拉
+			 * `remote.models` / `remote.session` 往往还没注册，那一刻取到 undefined 就再也不会重试，模型下拉
 			 * 会一直是空的（关掉插件再开才恢复）。正确做法是声明依赖，让宿主在服务就绪时
 			 * 回调；服务注册事件再兜一层，覆盖“底座在、子服务晚到”的部署。
 			 */
 			let injected = false;
-			if (typeof ctx.inject === 'function') {
+			for (const serviceName of ['remote.models', 'remote.session']) {
+				if (typeof ctx.inject !== 'function') break;
 				try {
-					ctx.inject(['remote.session'], (scope) => {
+					ctx.inject([serviceName], (scope) => {
 						void loadCatalog(scope);
 					});
 					injected = true;
 				} catch {
-					/* 宿主不支持动态依赖时退回一次性加载 */
+					/* 宿主不支持动态依赖时继续尝试下一个/一次性加载 */
 				}
 			}
 			if (!injected) {
@@ -2681,7 +2702,7 @@ h5.dsh-review-subgroup-title {
 			if (typeof ctx.on === 'function') {
 				try {
 					ctx.on('internal/service', (name) => {
-						if (name === 'remote' || name === 'remote.session') void loadCatalog();
+						if (name === 'remote' || name === 'remote.models' || name === 'remote.session') void loadCatalog();
 					});
 				} catch {
 					/* 事件通道不可用就靠 inject 的回调 */

@@ -445,7 +445,7 @@ async function stopJob(ctx, jobId, owner, reason) {
 
 /* ────────────────────────────── 插件入口 ────────────────────────────── */
 
-export function apply(ctx, config) {
+export async function apply(ctx, config) {
 	// 保留原始 config：volatile 字段是「活」的盒子，GUI 改完立刻反映在下次 resolve 上。
 	const rawConfig = config;
 	const snapshot = () => resolveSettings(unwrapConfig(rawConfig));
@@ -806,7 +806,15 @@ export function apply(ctx, config) {
 				/* 宿主不支持动态依赖时按 apply 时的探测结果 */
 			}
 		}
-		disposers.push(projections.register(createReviewStatusProjection({ trackWorkspaceChanges: () => trackWorkspaceChanges })));
+		// 0.2.1-rc.2 起 register() 返回可 await 的句柄（解析出带 dispose() 的 handle）；
+		// 更旧的宿主/测试桩只返回释放函数，await 后按函数处理。不要直接调用注册结果：
+		// 那是宿主保留的已弃用写法，0.3 起每次注册都应当等待句柄并在卸载时 dispose()。
+		const registration = projections.register(createReviewStatusProjection({ trackWorkspaceChanges: () => trackWorkspaceChanges }));
+		const handle = await registration;
+		if (handle !== undefined && handle !== null) {
+			if (typeof handle.dispose === 'function') disposers.push(() => handle.dispose());
+			else if (typeof handle === 'function') disposers.push(handle);
+		}
 	}
 	// 评审策略段落**始终注册**，但正文用函数按当前配置现算：
 	// `injectPolicy` 与模式的 when 都是 GUI 可改的 volatile 字段，注册时算一次会立刻过期
@@ -833,10 +841,10 @@ export function apply(ctx, config) {
 		disposers.push(disposeSection);
 	}
 
-	ctx.effect(() => () => {
+	ctx.effect(() => async () => {
 		for (const dispose of disposers.reverse()) {
 			try {
-				dispose?.();
+				await dispose?.();
 			} catch {
 				/* 卸载时不该因为一个 section 失败而卡住 */
 			}

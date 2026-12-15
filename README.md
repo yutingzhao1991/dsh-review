@@ -45,8 +45,10 @@ Or ask your agent to run `plugin_manager` → `install_bundle` with that absolut
 
 Restart the host afterwards. Updating works the same way: `git pull`, then restart.
 
-Requires **DSH 0.2.1 or newer**. The plugin declares this as `engines.dsh` in its manifest, so an
-older host refuses to install or activate it instead of failing later inside a review.
+Requires **DSH 0.2.1 or newer, including 0.3.x**. The plugin declares this as `engines.dsh` in its
+manifest, so an older host refuses to install or activate it instead of failing later inside a
+review. On DSH 0.3 the settings page reads the model catalog from `remote.models.catalog()`; older
+0.2.x hosts fall back to `remote.session.modelCatalog()`.
 
 ## Use
 

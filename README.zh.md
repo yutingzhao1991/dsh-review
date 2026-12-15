@@ -38,8 +38,9 @@ dsh plugin --profile web add ~/code/github/dsh-review     # web 换成你的 pro
 
 装完**重启宿主**。升级同理：`git pull` 之后重启。
 
-需要 **DSH 0.2.1 或更新版本**。插件在 manifest 里用 `engines.dsh` 声明了这一点，旧宿主会直接拒绝
-安装或激活，而不是等到真跑评审时才在子智能体启动那一步失败。
+需要 **DSH 0.2.1 或更新版本（含 0.3.x）**。插件在 manifest 里用 `engines.dsh` 声明了这一点，
+旧宿主会直接拒绝安装或激活，而不是等到真跑评审时才在子智能体启动那一步失败。DSH 0.3 起设置页
+从 `remote.models.catalog()` 读取模型目录；0.2.x 旧宿主回退到 `remote.session.modelCatalog()`。
 
 ## 怎么用
 

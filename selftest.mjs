@@ -189,7 +189,7 @@ async function loadPlugin({ plugin, harness = {}, services } = {}) {
 	}
 	const built = makeHarness({ ...harness, services: services ?? harness.services });
 	const mod = await import(PLUGIN);
-	mod.apply(built.ctx, config);
+	await mod.apply(built.ctx, config);
 	return { ...built, definition: built.state.tool, mod, config };
 }
 
@@ -1726,6 +1726,12 @@ async function loadClientBundle(options = {}) {
 			return catalogResult;
 		},
 	};
+	const remoteModels = {
+		catalog: async () => {
+			captured.catalogCalls += 1;
+			return catalogResult;
+		},
+	};
 	// 宿主事件总线：设置保存 / 适配器更新都会从这里推过来。插件应当只做静默刷新。
 	const remoteBus = {
 		$on: (event, handler) => {
@@ -1733,6 +1739,9 @@ async function loadClientBundle(options = {}) {
 			return () => {};
 		},
 	};
+	const scopedGet = (service) =>
+		service === 'remote.models' ? remoteModels : service === 'remote.session' ? remoteSession : service === 'remote' ? remoteBus : undefined;
+	const remoteScope = { get: scopedGet };
 	const ctx = {
 		locale: { bind: () => (key) => key, register: (ns, dictionaries) => (captured.locales.push({ ns, dictionaries }), () => {}) },
 		configForms: {
@@ -1754,12 +1763,16 @@ async function loadClientBundle(options = {}) {
 		},
 		// deferRemote 模拟「插件 apply 时 remote.session 还没注册」：先存下依赖声明，
 		// 等服务真的出现后由用例手动回调。
-		get: options.deferRemote === true ? () => undefined : (service) => (service === 'remote.session' ? remoteSession : service === 'remote' ? remoteBus : undefined),
+		get: options.deferRemote === true ? () => undefined : scopedGet,
 		inject: (deps, callback) => {
 			captured.injects.push(deps);
 			const fire = (scope) => callback(scope);
-			if (options.deferRemote === true) captured.remoteInject = fire;
-			else fire({ get: (service) => (service === 'remote.session' ? remoteSession : service === 'remote' ? remoteBus : undefined) });
+			if (options.deferRemote === true) {
+				captured.remoteInject = fire;
+				(captured.remoteInjects ??= []).push({ deps, fire });
+			} else {
+				fire(remoteScope);
+			}
 			return () => {};
 		},
 	};
@@ -2060,6 +2073,27 @@ function findAll(node, predicate) {
 	await new Promise((resolve) => setTimeout(resolve, 0));
 	check('J 服务晚到时自动补加载目录', face.hooks.reviewCatalog.getSnapshot().status === 'ready' && face.hooks.reviewCatalog.getSnapshot().groups.length === 1, JSON.stringify(face.hooks.reviewCatalog.getSnapshot()));
 	check('J 目录更新换了新快照对象', face.hooks.reviewCatalog.getSnapshot() !== idleSnapshot, 'same object');
+}
+
+{
+	// DSH 0.3：模型目录迁到 remote.models.catalog()。两条依赖都要声明，旧宿主仍靠
+	// remote.session.modelCatalog() 的兼容路径。
+	const { mod, ctx, captured } = await loadClientBundle({ deferRemote: true });
+	mod.apply(ctx);
+	check('J 声明了 remote.models 依赖', captured.injects.some((deps) => Array.isArray(deps) && deps.includes('remote.models')), JSON.stringify(captured.injects));
+	check('J 仍声明 remote.session 旧宿主依赖', captured.injects.some((deps) => Array.isArray(deps) && deps.includes('remote.session')), JSON.stringify(captured.injects));
+	const face = captured.registrations[0].options.inject();
+	const modelsInject = (captured.remoteInjects ?? []).find((entry) => entry.deps.includes('remote.models'));
+	check('J 保存了 remote.models 就绪回调', typeof modelsInject?.fire === 'function');
+	modelsInject.fire({
+		get: (service) =>
+			service === 'remote.models'
+				? { catalog: async () => ({ ok: true, value: { groups: [{ id: 'new-host', name: '0.3', models: [{ id: 'm1' }] }], failures: [] } }) }
+				: undefined,
+	});
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	const snapshot = face.hooks.reviewCatalog.getSnapshot();
+	check('J DSH 0.3 的 remote.models.catalog 目录能加载', snapshot.status === 'ready' && snapshot.groups[0]?.id === 'new-host', JSON.stringify(snapshot));
 }
 
 {
@@ -2616,6 +2650,20 @@ console.log('\nM. 评审状态投影');
 	check('M 有 workspaceChanges 时开启改动检测', registeredWithChanges.length === 1 && registeredWithChanges[0].init().changesEnabled === true);
 	await loadPlugin({ services: { sessionProjections: { register(definition) { registered.push(definition); return () => {}; } } } });
 	check('M 没有 workspaceChanges 时关闭改动检测', registered[registered.length - 1].init().changesEnabled === false);
+	// 0.3 的注册结果解析为带 dispose() 的句柄；不能沿用「直接把注册结果当释放函数调用」的旧写法。
+	let disposedProjection = 0;
+	let calledLegacyDisposer = 0;
+	const handle = { dispose: async () => { disposedProjection += 1; } };
+	const registration = Object.assign(() => { calledLegacyDisposer += 1; }, {
+		then(onFulfilled, onRejected) {
+			return Promise.resolve(handle).then(onFulfilled, onRejected);
+		},
+	});
+	const h = await loadPlugin({ services: { sessionProjections: { register() { return registration; } } } });
+	check('M 等待投影注册句柄', typeof registration.then === 'function');
+	await h.state.dispose();
+	check('M 卸载时 dispose 投影句柄', disposedProjection === 1, String(disposedProjection));
+	check('M 不把注册结果当旧释放函数调用', calledLegacyDisposer === 0, String(calledLegacyDisposer));
 }
 
 /* ────────────────────────────── N. 评审状态条 ────────────────────────────── */
